@@ -32,7 +32,11 @@ fn load_keypair(path: &PathBuf) -> Result<Keypair> {
     if let Ok(keypair) = pubky::recovery_file::decrypt_recovery_file(&bytes, "") {
         return Ok(keypair);
     }
-    let passphrase = rpassword::prompt_password("Recovery file passphrase: ")?;
+    // Non-interactive fallback for scripts; prompts on the TTY otherwise.
+    let passphrase = match std::env::var("PUBKY_MIGRATE_PASSPHRASE") {
+        Ok(p) => p,
+        Err(_) => rpassword::prompt_password("Recovery file passphrase: ")?,
+    };
     Ok(pubky::recovery_file::decrypt_recovery_file(
         &bytes,
         &passphrase,
@@ -61,6 +65,7 @@ async fn main() -> Result<()> {
         new_homeserver,
         cli.signup_token.as_deref(),
         cli.dry_run,
+        None,
     )
     .await?;
 

@@ -8,7 +8,10 @@
 use anyhow::Result;
 use pubky::{ClientId, Keypair, Pubky};
 use pubky_common::recovery_file::create_recovery_file;
-use pubky_testnet::{pubky_homeserver::ConnectionString, Testnet};
+use pubky_testnet::{
+    pubky_homeserver::{ConfigToml, ConnectionString},
+    EphemeralTestnet,
+};
 
 #[tokio::test]
 async fn migrates_identity_between_homeservers() -> Result<()> {
@@ -20,13 +23,18 @@ async fn migrates_identity_between_homeservers() -> Result<()> {
         .try_init();
 
     let conn: ConnectionString = std::env::var("TEST_PUBKY_CONNECTION_STRING")?.parse()?;
-    let mut testnet = Testnet::new_with_custom_postgres(conn).await?;
-    testnet.create_http_relay().await?;
-    let old_hs = testnet.create_random_homeserver().await?.public_key();
+    let mut testnet = EphemeralTestnet::builder()
+        .with_http_relay()
+        .postgres(conn)
+        .config(ConfigToml::default_test_config())
+        .build()
+        .await?;
+    let old_hs = testnet.homeserver_app().public_key();
     let new_hs = testnet.create_random_homeserver().await?.public_key();
 
     // Client wired to THIS testnet's bootstrap nodes and relays.
     let sdk = testnet.sdk()?;
+    let relay = testnet.http_relay().local_link_url();
 
     // An identity living on the OLD homeserver, with public and private data.
     let keypair = Keypair::random();
@@ -53,13 +61,13 @@ async fn migrates_identity_between_homeservers() -> Result<()> {
     assert_eq!(restored.public_key(), user);
 
     // Dry run: inventory only, record untouched.
-    let dry = pubky_migrate::migrate(|| testnet.sdk().map_err(anyhow::Error::from), restored, new_hs.clone(), None, true).await?;
+    let dry = pubky_migrate::migrate(|| testnet.sdk().map_err(anyhow::Error::from), restored, new_hs.clone(), None, true, Some(relay.clone())).await?;
     assert_eq!(dry.files.len(), 3);
     assert_eq!(sdk.get_homeserver_of(&user).await?.as_ref(), Some(&old_hs));
 
     // Real migration.
     let keypair2 = pubky::recovery_file::decrypt_recovery_file(&file, "test-passphrase")?;
-    let outcome = pubky_migrate::migrate(|| testnet.sdk().map_err(anyhow::Error::from), keypair2, new_hs.clone(), None, false).await?;
+    let outcome = pubky_migrate::migrate(|| testnet.sdk().map_err(anyhow::Error::from), keypair2, new_hs.clone(), None, false, Some(relay.clone())).await?;
     assert_eq!(outcome.files.len(), 3);
     assert_eq!(outcome.old_homeserver, old_hs);
     assert_eq!(outcome.new_homeserver, new_hs);

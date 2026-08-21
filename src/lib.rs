@@ -13,7 +13,11 @@
 //! App sessions/grants are not migrated; apps re-authorize on next use.
 
 use anyhow::{bail, Context, Result};
-use pubky::{ClientId, Keypair, Pubky, PubkySession, PublicKey};
+use pubky::{
+    AuthFlowKind, Capabilities, ClientId, Keypair, Pubky, PubkyGrantAuthFlow, PubkySession,
+    PubkySigner, PublicKey,
+};
+use url::Url;
 
 /// Storage roots mirrored by the migration.
 pub const ROOTS: [&str; 2] = ["/pub/", "/priv/"];
@@ -55,6 +59,49 @@ pub async fn list_all(session: &PubkySession, root: &str) -> Result<Vec<String>>
     Ok(paths)
 }
 
+/// Sign in to the old homeserver, preferring read-only capabilities.
+///
+/// The plain `signin()` requests a root grant, which restricted homeservers
+/// (e.g. accounts with `allowed_write_paths`) reject — so try an auth flow
+/// with explicit read-only capabilities first, falling back to `/pub/` only.
+/// Legacy (pre-grant-auth) homeservers reject all of that; for those, fall
+/// back to the deprecated cookie signin.
+async fn signin_read_only(
+    pubky: &Pubky,
+    signer: &PubkySigner,
+    auth_relay: Option<&Url>,
+) -> Result<PubkySession> {
+    let mut last_err = None;
+    for caps_str in ["/pub/:r,/priv/:r", "/pub/:r"] {
+        let caps = caps_str.parse::<Capabilities>()?.normalize();
+        let mut builder = PubkyGrantAuthFlow::builder(
+            &caps,
+            AuthFlowKind::signin(),
+            ClientId::new("pubky.migrate")?,
+        )
+        .client(pubky.client().clone());
+        if let Some(relay) = auth_relay {
+            builder = builder.relay(relay.clone());
+        }
+        let flow = builder.start()?;
+        signer.approve_auth(flow.authorization_url()).await?;
+        match flow.await_approval().await {
+            Ok(session) => return Ok(session),
+            Err(e) => {
+                eprintln!("warning: signin with capabilities {caps_str} failed: {e:#}");
+                last_err = Some(e);
+            }
+        }
+    }
+
+    eprintln!("grant auth failed; trying legacy cookie signin");
+    #[allow(deprecated)]
+    match signer.signin_cookie().await {
+        Ok(session) => Ok(session),
+        Err(e) => Err(last_err.unwrap_or(e)).context("signin on old homeserver"),
+    }
+}
+
 /// Run the migration. With `dry_run`, only the inventory is performed.
 ///
 /// `new_client` must build clients for the network the homeservers live on
@@ -67,6 +114,7 @@ pub async fn migrate<F>(
     new_homeserver: PublicKey,
     signup_token: Option<&str>,
     dry_run: bool,
+    auth_relay: Option<Url>,
 ) -> Result<Outcome>
 where
     F: Fn() -> Result<Pubky>,
@@ -90,7 +138,8 @@ where
     }
 
     // Sign in on the CURRENT homeserver (the record still points there).
-    let old = signer_old.signin(ClientId::new("pubky.migrate")?).await?;
+    // Read-only grant: the public homeserver rejects root-capability signins.
+    let old = signin_read_only(&client_old, &signer_old, auth_relay.as_ref()).await?;
 
     // Inventory, then download everything BEFORE the record switch:
     // afterwards, this client's cache may resolve the identity to the
