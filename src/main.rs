@@ -10,7 +10,7 @@ struct Cli {
     /// Public key of the new homeserver (z-base32, e.g. 5kci6da9...)
     new_homeserver: String,
 
-    /// Recovery file of the identity to migrate (exported from pubky-app / pubky-ring)
+    /// Recovery file of the identity (exported from pubky-app / pubky-ring)
     #[arg(long)]
     recovery_file: PathBuf,
 
@@ -18,9 +18,19 @@ struct Cli {
     #[arg(long)]
     signup_token: Option<String>,
 
-    /// Only list what would be migrated; change nothing
+    /// Only list what would be migrated/deleted; change nothing
     #[arg(long)]
     dry_run: bool,
+
+    /// Delete the identity's files from the OLD homeserver instead of
+    /// migrating. Only files with a byte-identical copy on the new
+    /// homeserver are deleted. Requires --old-homeserver-url.
+    #[arg(long)]
+    delete_old: bool,
+
+    /// ICANN base URL of the old homeserver (e.g. https://homeserver.pubky.app)
+    #[arg(long, requires = "delete_old")]
+    old_homeserver_url: Option<String>,
 
     /// Use a local testnet instead of the main network
     #[arg(long)]
@@ -59,15 +69,43 @@ async fn main() -> Result<()> {
         .map_err(anyhow::Error::from)
     };
 
-    let outcome = pubky_migrate::migrate(
-        new_client,
-        keypair,
-        new_homeserver,
-        cli.signup_token.as_deref(),
-        cli.dry_run,
-        None,
-    )
-    .await?;
+    let outcome = if cli.delete_old {
+        let old_url = url::Url::parse(cli.old_homeserver_url.as_deref().unwrap_or_default())
+            .context("invalid --old-homeserver-url")?;
+        let outcome = pubky_migrate::delete_old(
+            new_client,
+            keypair,
+            new_homeserver,
+            old_url,
+            cli.dry_run,
+        )
+        .await?;
+        if cli.dry_run {
+            println!(
+                "dry run: {} files would be deleted from the old homeserver, {} kept; nothing was changed",
+                outcome.deleted.len(),
+                outcome.skipped.len(),
+            );
+        } else {
+            println!(
+                "done: deleted {} files ({} bytes) from the old homeserver, {} skipped",
+                outcome.deleted.len(),
+                outcome.bytes,
+                outcome.skipped.len(),
+            );
+        }
+        return Ok(());
+    } else {
+        pubky_migrate::migrate(
+            new_client,
+            keypair,
+            new_homeserver,
+            cli.signup_token.as_deref(),
+            cli.dry_run,
+            None,
+        )
+        .await?
+    };
 
     if cli.dry_run {
         println!(

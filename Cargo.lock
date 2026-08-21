@@ -3024,6 +3024,7 @@ dependencies = [
  "pubky",
  "pubky-common",
  "pubky-testnet",
+ "reqwest 0.13.4",
  "rpassword",
  "tokio",
  "tracing-subscriber",

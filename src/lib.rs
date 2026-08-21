@@ -19,6 +19,8 @@ use pubky::{
 };
 use url::Url;
 
+pub mod legacy;
+
 /// Storage roots mirrored by the migration.
 pub const ROOTS: [&str; 2] = ["/pub/", "/priv/"];
 /// Files per LIST page.
@@ -100,6 +102,107 @@ async fn signin_read_only(
         Ok(session) => Ok(session),
         Err(e) => Err(last_err.unwrap_or(e)).context("signin on old homeserver"),
     }
+}
+
+pub struct DeleteOutcome {
+    /// Files deleted from the old homeserver (identical copy verified on the new one).
+    pub deleted: Vec<String>,
+    /// Files left on the old homeserver (missing or different on the new one).
+    pub skipped: Vec<String>,
+    pub bytes: u64,
+}
+
+/// Delete the identity's files from the old homeserver, after verifying that
+/// an identical copy exists on the new one.
+///
+/// Safety properties:
+/// - refuses to run unless the identity's pkarr record currently points at
+///   `new_homeserver` (i.e. the migration already happened),
+/// - a file is only deleted when its bytes on the new homeserver are
+///   identical to the old ones; anything else is skipped and reported,
+/// - the account itself is left in place (there is no account-deletion API).
+///
+/// `old_homeserver_url` is the old homeserver's ICANN base URL
+/// (e.g. `https://homeserver.pubky.app`). The old server is talked to with
+/// the legacy cookie protocol because its address can no longer be resolved
+/// from the identity record (that now points at the new homeserver).
+pub async fn delete_old<F>(
+    new_client: F,
+    keypair: Keypair,
+    new_homeserver: PublicKey,
+    old_homeserver_url: Url,
+    dry_run: bool,
+) -> Result<DeleteOutcome>
+where
+    F: Fn() -> Result<Pubky>,
+{
+    let user = keypair.public_key();
+
+    // Safety anchor: the record must point at the new homeserver.
+    let client = new_client()?;
+    let current = client
+        .get_homeserver_of(&user)
+        .await?
+        .context("no homeserver record found for this identity")?;
+    if current != new_homeserver {
+        bail!(
+            "identity record points at {current}, not the new homeserver {new_homeserver}; \
+             refusing to delete (run the migration first)"
+        );
+    }
+    println!("identity: {user}");
+    println!("record points at new homeserver: {current}");
+
+    // New side: root session (the record resolves to the new homeserver).
+    let new = client
+        .signer(keypair.clone())
+        .signin(ClientId::new("pubky.migrate")?)
+        .await
+        .context("signin on new homeserver")?;
+
+    // Old side: legacy cookie session over plain HTTP.
+    let old = legacy::LegacyClient::signin(old_homeserver_url, &keypair).await?;
+    let mut old_files = Vec::new();
+    for root in ROOTS {
+        match old.list(root).await {
+            Ok(paths) => {
+                println!("{root} {} files on old homeserver", paths.len());
+                old_files.extend(paths);
+            }
+            Err(e) => eprintln!("warning: could not list {root} on old homeserver: {e:#}"),
+        }
+    }
+
+    let mut outcome = DeleteOutcome {
+        deleted: Vec::new(),
+        skipped: Vec::new(),
+        bytes: 0,
+    };
+    for path in &old_files {
+        let old_bytes = old.get(path).await?;
+        let new_bytes = match new.storage().get(path).await {
+            Ok(resp) => Some(resp.bytes().await?),
+            Err(_) => None,
+        };
+        match new_bytes {
+            Some(new_bytes) if new_bytes.as_ref() == old_bytes.as_slice() => {
+                if dry_run {
+                    println!("would delete {path} ({} bytes)", old_bytes.len());
+                } else {
+                    old.delete(path).await?;
+                    println!("deleted {path}");
+                }
+                outcome.bytes += old_bytes.len() as u64;
+                outcome.deleted.push(path.clone());
+            }
+            _ => {
+                eprintln!("skipping {path}: missing or different on the new homeserver");
+                outcome.skipped.push(path.clone());
+            }
+        }
+    }
+
+    Ok(outcome)
 }
 
 /// Run the migration. With `dry_run`, only the inventory is performed.

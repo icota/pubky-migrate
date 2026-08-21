@@ -30,6 +30,10 @@ async fn migrates_identity_between_homeservers() -> Result<()> {
         .build()
         .await?;
     let old_hs = testnet.homeserver_app().public_key();
+    let old_url = testnet
+        .homeserver_app()
+        .client_server()
+        .icann_http_url_string();
     let new_hs = testnet.create_random_homeserver().await?.public_key();
 
     // Client wired to THIS testnet's bootstrap nodes and relays.
@@ -98,6 +102,60 @@ async fn migrates_identity_between_homeservers() -> Result<()> {
         .text()
         .await?;
     assert_eq!(private, "private-stuff");
+
+    // ── delete_old ──────────────────────────────────────────────────────
+    let keypair3 = pubky::recovery_file::decrypt_recovery_file(&file, "test-passphrase")?;
+    let old_url = url::Url::parse(&old_url)?;
+
+    // dry run: deletes nothing.
+    let dry = pubky_migrate::delete_old(
+        || testnet.sdk().map_err(anyhow::Error::from),
+        keypair3.clone(),
+        new_hs.clone(),
+        old_url.clone(),
+        true,
+    )
+    .await?;
+    assert_eq!(dry.deleted.len(), 3);
+    assert!(dry.skipped.is_empty());
+    let probe = pubky_migrate::legacy::LegacyClient::signin(old_url.clone(), &keypair3).await?;
+    assert_eq!(probe.list("/pub/").await?.len(), 2, "dry run must not delete");
+    assert_eq!(probe.list("/priv/").await?.len(), 1, "dry run must not delete");
+
+    // real run: deletes everything from the old homeserver.
+    let outcome = pubky_migrate::delete_old(
+        || testnet.sdk().map_err(anyhow::Error::from),
+        keypair3.clone(),
+        new_hs.clone(),
+        old_url.clone(),
+        false,
+    )
+    .await?;
+    assert_eq!(outcome.deleted.len(), 3);
+    assert!(outcome.skipped.is_empty());
+    assert_eq!(probe.list("/pub/").await?.len(), 0, "old homeserver must be empty");
+    assert_eq!(probe.list("/priv/").await?.len(), 0, "old homeserver must be empty");
+
+    // ...and is refused when the record points at the homeserver being cleaned.
+    let refused = pubky_migrate::delete_old(
+        || testnet.sdk().map_err(anyhow::Error::from),
+        keypair3,
+        old_hs.clone(), // wrong anchor: record points at new_hs
+        old_url,
+        true,
+    )
+    .await;
+    assert!(refused.is_err());
+
+    // The new homeserver still serves everything.
+    let body = testnet
+        .sdk()?
+        .public_storage()
+        .get(format!("pubky://{}/pub/pubky.app/profile.json", user.z32()))
+        .await?
+        .text()
+        .await?;
+    assert_eq!(body, r#"{"name":"test"}"#);
 
     Ok(())
 }

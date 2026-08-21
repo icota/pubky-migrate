@@ -35,6 +35,30 @@ cargo run -- <NEW_HOMESERVER_PUBKEY> \
   --signup-token XXXX-XXXX-XXXX
 ```
 
+## Deleting the old copy
+
+After a successful migration, the old homeserver still holds a copy of your
+data. Delete it with `--delete-old`:
+
+```bash
+cargo run -- <NEW_HOMESERVER_PUBKEY> \
+  --recovery-file ./my.pkarr \
+  --delete-old --old-homeserver-url https://homeserver.pubky.app
+```
+
+Safety properties:
+
+- refuses to run unless your pkarr record points at the new homeserver,
+- a file is deleted only when the new homeserver serves a **byte-identical**
+  copy; anything missing or different is skipped and reported,
+- `--dry-run` shows what would be deleted without changing anything,
+- the account itself is left in place (homeservers have no account-deletion
+  API); it is dormant and unreachable via your identity.
+
+The old homeserver is talked to with the legacy cookie protocol
+(`POST /session` + `pubky-host` addressing), which works with both pre-v0.10
+and current homeservers.
+
 ## Notes
 
 - Files are buffered in memory during the move.
